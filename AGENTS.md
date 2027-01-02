@@ -11,7 +11,7 @@ iOS 输入法，使用 Rime 引擎：主 App 负责设置和 WebDAV 同步，键
 - 插件：代码在 rhyme-smart-english 仓库，子模块为 `Plugins/smart-english`，由 `scripts/prepare-schema.sh` 放进 `SharedSupport`。同时修改插件时，用环境变量 `RHYME_SMART_ENGLISH=<插件仓库>` 代替子模块。
 - `Packages/RimeSync/`：WebDAV 客户端、快照搬运、万象设置和剪贴板同步，不依赖 librime。
 - `Reference/`：采集系统原生键盘截图和坐标的独立工程，不随产品发布。
-- `docs/`：暂未实现的方案。`clipboard-background-sync.md` 记录不弹出键盘也能同步剪贴板的做法和待查明的现象。
+- `docs/`：方案记录。`clipboard-background-sync.md` 记录不弹出键盘也能同步剪贴板的做法、比较过的方案和待查明的现象。
 
 ## 命令
 
@@ -50,13 +50,14 @@ IPA 由 `.github/workflows/build.yml` 构建。推送会取消同一分支上正
 - 上述 17pt 常见于键盘没有收起就切换 App 之后，离开前已经收起则不出现。`KeyboardSettings.dismissOnAppSwitch` 因此在底边上滑或宿主失去活跃状态时收起键盘，默认关闭。真机（iOS 27.3）已确认有效；iOS 27.2 模拟器中键盘会收起，返回后仍多 17pt，所以不能用模拟器判断这个开关是否有效。
 - 浅色键帽的颜色来自 `KeyFillView` 的滤镜，结果略超纯白，截图会截断到 255，不能靠截图判断颜色是否一致。要验证滤镜是否生效，可临时把底色改成黑色，生效时键帽仍是白色。
 - 键帽的滤镜要取到背后的底色才有颜色。`KeysView` 和它的上级视图整体改变透明度时，必须关闭 `allowsGroupOpacity`，否则淡入淡出期间键帽会消失。
-- `Shortcuts/sync-sms-code.shortcut` 由 `scripts/build-shortcut.sh` 生成，不要手改。修改 `SyncCodeIntent` 的名称或参数名后要重新生成。只能在 macOS 27 以上签名，旧系统会丢掉 `WFWorkflowTriggers`。
+- `Shortcuts/` 中的两个快捷指令由 `scripts/build-shortcut.sh` 生成，不要手改。修改 `SyncCodeIntent`、`SyncClipboardIntent` 的名称或参数名后要重新生成。只能在 macOS 27 以上签名，旧系统会丢掉 `WFWorkflowTriggers`。
 - 数字页和符号页点按后是否返回字母页，以 `Reference` 的 `testPageReturn` 和 `testPageReturnNine` 实测为准，规则在 `KeyboardPage.returnsToLetters`。
 - 展开候选的动画按 `Reference` 的 `testExpandAnimation` 录像还原：0.25 秒，一行候选滑到网格位置，其余各行随下边缘露出，按键淡出。`CandidateBar` 始终占满展开后的范围，收起时靠 `point(inside:)` 把下方的触摸留给按键。
 - 触发范围以 `Reference` 中 `testTouchAreas` 的逐点实测为准。系统会丢掉落在扩展全透明像素上的触摸，所以可触摸区域必须垫 `UIColor.touchable`，不能改回透明。
 - 键盘扩展只有剪贴板同步会联网。账号经 `ClipboardAccess` 放进以 App Group 命名的钥匙串分组，只在用户打开开关时存在，关闭后立即删除；不要写进共享容器的文件，也不要用于其他功能。
 - 剪贴板只有 `<同步目录>/clipboard.txt` 一个文件，是“只写本机设备目录”的唯一例外。规则与 rhyme-webdav 的 `mirror/clipboard.go` 一致，修改时两边都要检查。状态文件和日志只能记录摘要，不能记录原文。实时送达依靠 rhyme-webdav 的长轮询（`Prefer: wait=秒数`），其他服务器没有返回 `Preference-Applied` 时按间隔检查。
 - 短信验证码由快捷指令交给 `SyncCodeIntent`，在后台的主 App 进程中运行。后台不能读写 `UIPasteboard`，所以只上传，不改动 `clipboard-state.json`。识别规则在 `VerificationCode`，调整时把出错的短信改写后加进 `VerificationCodeTests`，不要提交真实验证码。
+- 循环运行的快捷指令通过 `SyncClipboardIntent` 调用 `ClipboardSync.exchange`，剪贴板由快捷指令读写。后台读不到 `changeCount`，只能比较摘要，状态存在 `clipboard-state.json` 的 `shortcut` 中。键盘可能同时在同步，所以每次联网后都要重新读取状态，并用 `synced` 告诉键盘哪些内容不是新复制的。动作报错会让循环停止，断网时要正常返回。
 - 剪贴板同步记录由 `EventLog` 写入 `clipboard-log.jsonl`，键盘和主 App 都会追加。只写时间、方向和结果，连内容长度也不写。引擎测试编译 `Shared/` 时没有 `RimeSync` 模块，依赖它的代码不要放进 `Shared/`。
 - 读取 `UIPasteboard` 的内容可能弹出系统询问并阻塞，不能放在主线程；先比较 `changeCount`，没有变化就不读取。
 - 依赖版本以提交号或 SHA-256 锁定在脚本里；升级内置组件时同步更新 `Resources/THIRD_PARTY_NOTICES.txt`。

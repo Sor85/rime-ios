@@ -54,13 +54,33 @@ public struct ClipboardSync: Sendable {
         case recovered
     }
 
-    struct State: Codable {
+    /// 快捷指令交来的剪贴板。
+    public enum Handed: Equatable, Sendable {
+        case text(String)
+        /// 图片等不能同步的内容。
+        case other
+        case empty
+    }
+
+    struct State: Codable, Equatable {
         /// 已经处理过的本机剪贴板。
         var changeCount: Int
         /// 上次同步的文字的 SHA-256，不保存原文。
         var digest: String?
         /// 远端文件上次的 ETag。
         var version: String?
+        /// 没有用快捷指令同步过时为 nil。
+        var shortcut: Shortcut?
+    }
+
+    /// 快捷指令的同步状态。后台读不到 `changeCount`，只能比较内容的摘要。
+    struct Shortcut: Codable, Equatable {
+        /// 上次交来的内容。
+        var received: String?
+        /// 快捷指令同步过、键盘还没有看到的内容。键盘遇到它时不当成新复制的。
+        var synced: String?
+        /// 每秒都会运行，相同的错误只记一次。
+        var failure: String?
     }
 
     public static let fileName = "clipboard.txt"
@@ -107,6 +127,87 @@ public struct ClipboardSync: Sendable {
                 try await Task.sleep(for: .seconds(2))
             }
         }
+    }
+
+    /// 供循环运行的快捷指令调用：剪贴板由快捷指令读写，这里只联网和判断方向，不等待更新。
+    ///
+    /// 与键盘共用状态文件，两者可能同时运行，所以每次联网后都重新读取状态。
+    /// - Returns: 需要写入剪贴板的文字，没有时为 nil。
+    public func exchange(_ content: Handed) async throws -> String? {
+        do {
+            let text = try await exchangeOnce(content)
+            if var state = load(), state.shortcut?.failure != nil {
+                state.shortcut?.failure = nil
+                try save(state)
+                log(.recovered)
+            }
+            return text
+        } catch {
+            var state = load() ?? State(changeCount: 0)
+            if state.shortcut?.failure != error.localizedDescription {
+                // 保留 received 为空，下次仍按首次运行处理。
+                var shortcut = state.shortcut ?? Shortcut()
+                shortcut.failure = error.localizedDescription
+                state.shortcut = shortcut
+                try? save(state)
+                log(.failed(error.localizedDescription))
+            }
+            throw error
+        }
+    }
+
+    private func exchangeOnce(_ content: Handed) async throws -> String? {
+        let initial = load() ?? State(changeCount: 0)
+        let received: String
+        var data: Data?
+        switch content {
+        case .text(let text):
+            received = Self.mark(text)
+            data = Self.encode(text)
+        case .other: received = "other"
+        case .empty: received = "empty"
+        }
+        // 首次运行时无法判断内容是什么时候复制的，不上传。
+        // 读取剪贴板之后键盘可能刚同步过，此时交来的是旧内容，与上次交来的相同，不能上传。
+        let isNew = content != .empty && initial.shortcut?.received != nil
+            && received != initial.shortcut?.received && received != initial.shortcut?.synced
+            && (data == nil || data.map(Self.digest) != initial.digest)
+
+        if isNew, let data {
+            try await upload(data)
+            var state = load() ?? initial
+            state.digest = Self.digest(data)
+            state.version = nil
+            state.shortcut = Shortcut(received: received, synced: received, failure: state.shortcut?.failure)
+            try save(state)
+            log(.uploaded)
+            return nil
+        }
+        if isNew { log(.unsupported(content == .other ? .notText : .tooLong)) }
+
+        let remote = try await client.download(file, ifChangedFrom: initial.version, wait: nil)
+        let current = load() ?? initial
+        var state = current
+        var shortcut = state.shortcut ?? Shortcut()
+        shortcut.received = received
+        state.version = remote.version
+        var result: String?
+        if let content = remote.data, let text = String(data: content, encoding: .utf8),
+           let data = Self.encode(text), Self.digest(data) != state.digest {
+            state.digest = Self.digest(data)
+            if isNew {
+                log(.keptLocal)
+            } else {
+                shortcut.synced = Self.mark(text)
+                if shortcut.synced != received {
+                    result = text
+                    log(.downloaded)
+                }
+            }
+        }
+        state.shortcut = shortcut
+        if state != current { try save(state) }
+        return result
     }
 
     /// 持续同步，直到任务取消。
@@ -160,12 +261,18 @@ public struct ClipboardSync: Sendable {
                 if let reason = unsupported(copied?.text) { log(.unsupported(reason)) }
             }
             if let text = copied?.text, let data = Self.encode(text) {
-                // 重启后计数从头开始，内容没变就不是新复制的。
-                if count < state.changeCount, Self.digest(data) == state.digest {
+                // 重启后计数从头开始，内容没变就不是新复制的。快捷指令写入或上传过的也不是。
+                if count < state.changeCount && Self.digest(data) == state.digest || Self.mark(text) == state.shortcut?.synced {
                     hasLocalChange = false
+                    state.changeCount = count
+                    state.digest = Self.digest(data)
+                    state.shortcut?.synced = nil
+                    try save(state)
                 } else {
                     try await upload(data)
-                    try save(State(changeCount: count, digest: Self.digest(data)))
+                    var shortcut = load()?.shortcut
+                    shortcut?.synced = nil
+                    try save(State(changeCount: count, digest: Self.digest(data), shortcut: shortcut))
                     copied = nil
                     log(.uploaded)
                     return (.uploaded, true)
@@ -185,6 +292,9 @@ public struct ClipboardSync: Sendable {
         guard let remote = try await download(since: previous, wait: hasLocalChange ? nil : wait, unlessCopiedAfter: count) else {
             return (.unchanged, true)
         }
+        // 等待期间快捷指令可能已经同步过。
+        state = load() ?? state
+        state.changeCount = count
         state.version = remote.version
         var outcome = Outcome.unchanged
         if let content = remote.data, let text = String(data: content, encoding: .utf8),
@@ -195,6 +305,7 @@ public struct ClipboardSync: Sendable {
             // 本机刚复制的图片等内容虽然不上传，也不能覆盖。
             if !hasLocalChange {
                 clipboard.write(text)
+                state.shortcut?.synced = nil
                 state.changeCount = clipboard.changeCount
                 outcome = .downloaded
                 log(state.changeCount == count ? .writeFailed : .downloaded)
@@ -255,6 +366,11 @@ public struct ClipboardSync: Sendable {
 
     private static func digest(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// 快捷指令读写剪贴板时可能改动换行和首尾空白，比较时忽略这些差别。
+    private static func mark(_ text: String) -> String {
+        digest(Data(text.replacingOccurrences(of: "\r\n", with: "\n").trimmingCharacters(in: .whitespacesAndNewlines).utf8))
     }
 
     private func load() -> State? {

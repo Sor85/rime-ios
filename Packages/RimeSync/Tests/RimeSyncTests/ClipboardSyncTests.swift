@@ -220,6 +220,127 @@ struct ClipboardSyncTests {
         #expect(pc.clipboard.text == "123456")
     }
 
+    @Test func 快捷指令与电脑互传() async throws {
+        let phone = try Device(remote: remote), pc = try Device(remote: remote)
+        // 首次运行前复制的内容不上传。
+        #expect(try await phone.sync.exchange(.text("旧内容")) == nil)
+        #expect(try await pc.sync.run() == .unchanged)
+        #expect(try await phone.sync.exchange(.text("手机")) == nil)
+        #expect(try await pc.sync.run() == .downloaded)
+        #expect(pc.clipboard.text == "手机")
+        pc.clipboard.copy("来自电脑\r\n第二行\r\n")
+        try await pc.sync.run()
+        #expect(try await phone.sync.exchange(.text("手机")) == "来自电脑\r\n第二行\r\n")
+        // 快捷指令读回时换行可能变化，不能当成新复制的。
+        for _ in 0..<2 { #expect(try await phone.sync.exchange(.text("来自电脑\n第二行")) == nil) }
+        #expect(phone.events.take() == [.uploaded, .downloaded])
+        #expect(try await pc.sync.run() == .unchanged)
+        // 两边都有新内容时以手机为准。
+        pc.clipboard.copy("电脑的新内容")
+        try await pc.sync.run()
+        #expect(try await phone.sync.exchange(.text("手机的新内容")) == nil)
+        #expect(try await pc.sync.run() == .downloaded)
+        #expect(pc.clipboard.text == "手机的新内容")
+        #expect(phone.clipboard.reads == 0)
+        #expect(!(try String(contentsOf: phone.state, encoding: .utf8)).contains("手机"))
+    }
+
+    @Test(arguments: [.other, .text(String(repeating: "长", count: ClipboardSync.maxSize / 3 + 1))] as [ClipboardSync.Handed])
+    func 快捷指令不覆盖刚复制的图片(content: ClipboardSync.Handed) async throws {
+        let phone = try Device(remote: remote), pc = try Device(remote: remote)
+        #expect(try await phone.sync.exchange(.empty) == nil)
+        pc.clipboard.copy("电脑")
+        try await pc.sync.run()
+        for _ in 0..<2 { #expect(try await phone.sync.exchange(content) == nil) }
+        #expect(phone.events.take() == [.unsupported(content == .other ? .notText : .tooLong), .keptLocal])
+        pc.clipboard.copy("之后的新内容")
+        try await pc.sync.run()
+        #expect(try await phone.sync.exchange(content) == "之后的新内容")
+    }
+
+    @Test func 键盘不把快捷指令同步过的内容当成新复制的() async throws {
+        let phone = try Device(remote: remote), pc = try Device(remote: remote)
+        #expect(try await phone.sync.exchange(.empty) == nil)
+        // 分别是快捷指令写入和上传过的内容。
+        for text in ["来自电脑", "来自手机"] {
+            if text == "来自电脑" {
+                pc.clipboard.copy(text)
+                try await pc.sync.run()
+                #expect(try await phone.sync.exchange(.empty) == text)
+            } else {
+                #expect(try await phone.sync.exchange(.text(text)) == nil)
+            }
+            phone.clipboard.copy(text)
+            pc.clipboard.copy("快捷指令停止后的新内容 \(text)")
+            try await pc.sync.run()
+            #expect(try await phone.sync.run() == .downloaded)
+            #expect(phone.clipboard.text == "快捷指令停止后的新内容 \(text)")
+        }
+        // 键盘看到之后再复制相同的文字，仍算新复制的。
+        #expect(try await phone.sync.exchange(.text("再次复制")) == nil)
+        phone.clipboard.copy("再次复制")
+        try await phone.sync.run()
+        pc.clipboard.copy("电脑")
+        try await pc.sync.run()
+        phone.clipboard.copy("再次复制")
+        #expect(try await phone.sync.run() == .uploaded)
+    }
+
+    @Test func 快捷指令不上传键盘同步前读到的旧内容() async throws {
+        let phone = try Device(remote: remote), pc = try Device(remote: remote)
+        #expect(try await phone.sync.exchange(.text("旧")) == nil)
+        pc.clipboard.copy("来自电脑")
+        try await pc.sync.run()
+        #expect(try await phone.sync.run() == .downloaded)
+        #expect(try await phone.sync.exchange(.text("旧")) == nil)
+        #expect(try await phone.sync.exchange(.text("来自电脑")) == nil)
+        #expect(try await pc.sync.run() == .unchanged)
+        #expect(pc.clipboard.text == "来自电脑")
+    }
+
+    @Test func 快捷指令断网后会重新上传且只记一次错误() async throws {
+        let phone = try Device(remote: remote)
+        #expect(try await phone.sync.exchange(.empty) == nil)
+        let events = Events()
+        func sync(_ root: URL) -> ClipboardSync {
+            ClipboardAccess(root: root, username: "test", password: testPassword, remotePath: remote)
+                .sync(clipboard: phone.clipboard, stateURL: phone.state, log: { events.add($0) })
+        }
+        let offline = sync(URL(string: "http://127.0.0.1:1/")!)
+        for _ in 0..<3 { await #expect(throws: URLError.self) { try await offline.exchange(.text("没传上去")) } }
+        #expect(events.take().count == 1)
+        #expect(try await sync(serverURL!).exchange(.text("没传上去")) == nil)
+        #expect(events.take() == [.uploaded, .recovered])
+    }
+
+    @Test func 快捷指令与键盘同时运行时互传() async throws {
+        let phone = try Device(remote: remote), pc = try Device(remote: remote)
+        let keyboard = Task { await phone.sync.watch(retry: .milliseconds(100)) { _ in } }
+        let desktop = Task { await pc.sync.watch(retry: .milliseconds(100)) { _ in } }
+        let shortcut = Task {
+            while !Task.isCancelled {
+                let content = phone.clipboard.text.map(ClipboardSync.Handed.text) ?? .empty
+                if let text = try? await phone.sync.exchange(content) { phone.clipboard.write(text) }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+        }
+        try await Task.sleep(for: .milliseconds(300))
+        // Apache 的 ETag 只精确到秒，所以每条的长度都不同。
+        for index in 1...6 {
+            let text = String(repeating: "字", count: index * 2), reply = text + "复"
+            phone.clipboard.copy(text)
+            #expect(await pc.clipboard.wait(for: text) != nil, "电脑没有收到第 \(index) 条")
+            try await Task.sleep(for: .milliseconds(300))
+            pc.clipboard.copy(reply)
+            #expect(await phone.clipboard.wait(for: reply) != nil, "手机没有收到第 \(index) 条")
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(pc.clipboard.text == reply)
+            #expect(phone.clipboard.text == reply)
+        }
+        for task in [keyboard, desktop, shortcut] { task.cancel() }
+        for task in [keyboard, desktop, shortcut] { await task.value }
+    }
+
     @Test func 剪贴板文件不影响词库同步() async throws {
         let phone = try Device(remote: remote)
         phone.clipboard.copy("内容")

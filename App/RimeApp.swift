@@ -288,17 +288,22 @@ struct SyncView: View {
             }
 
             if sync.syncsClipboard {
-                Card("短信验证码") {
-                    Link(destination: SyncCodeIntent.shortcut) { JumpLabel(title: "下载快捷指令", isExternal: true) }
+                Card("快捷指令") {
+                    Link(destination: SyncClipboardIntent.shortcut) {
+                        JumpLabel(title: "同步剪贴板", detail: "运行后不弹出键盘也能互传文字。锁屏或运行其他快捷指令时会停止，需要重新运行。", isExternal: true)
+                    }
+                    Link(destination: SyncCodeIntent.shortcut) {
+                        JumpLabel(title: "同步短信验证码", detail: "收到短信后自动上传验证码。需要 iOS 27，并在快捷指令中关闭“运行前确认”。", isExternal: true)
+                    }
                     if let bundle = Bundle.main.bundleIdentifier, bundle != SyncCodeIntent.declaredBundle {
                         ValueRow(title: "当前包名", value: bundle)
                             .textSelection(.enabled)
-                        Text("重新签名时包名已改变，下载的快捷指令可能找不到“韵”。需要在快捷指令中删除原动作，重新添加“韵”的“同步短信验证码”，并把“短信”设为“快捷指令输入”。")
+                        Text("重新签名时包名已改变，下载的快捷指令可能找不到“韵”。需要在快捷指令中删除原动作，重新添加“韵”的同名动作：“同步短信验证码”的“短信”设为“快捷指令输入”，“同步剪贴板”的“文字”和“其他内容”设为同名变量。")
                             .font(.subheadline)
                             .foregroundStyle(Theme.danger)
                     }
                 } note: {
-                    Text("收到短信后自动上传验证码。需要 iOS 27，并在快捷指令中关闭“运行前确认”。")
+                    Text("“同步剪贴板”无法识别密码管理器的保密标记，复制的密码也会上传。").foregroundStyle(Theme.danger)
                 }
             }
         }

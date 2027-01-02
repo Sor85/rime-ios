@@ -182,6 +182,8 @@ struct RowLabel: View {
             }
             if let detail { Text(detail).font(.subheadline).foregroundStyle(Theme.muted) }
         }
+        // 放在按钮和链接里时，多行文字默认居中。
+        .multilineTextAlignment(.leading)
         .opacity(isEnabled ? 1 : 0.42)
     }
 }
